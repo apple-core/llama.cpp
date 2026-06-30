@@ -108,6 +108,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         list(APPEND GGML_CPU_SOURCES
             ggml-cpu/arch/arm/quants.c
             ggml-cpu/arch/arm/repack.cpp
+            #新增自己的汇编优化
+            ggml-cpu/arch/arm/Phytium_dot_q8_0_q8.S
             )
 
         if (MSVC AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")

@@ -964,7 +964,48 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+//==============================================================================================================================================================================
+//量化q8的修改内容
+#define Phytium
+#if defined(Phytium)
+
+#ifndef __aarch64__
+#define __aarch64__
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+// 【ARM64 平台】调用我们在外部 .S 文件里写的纯汇编实现
+// (也就是上面那段 extern "C" 的声明)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void ggml_vec_dot_q8_0_q8_0(int n, 
+    float * GGML_RESTRICT s, 
+    size_t bs, 
+    const void * GGML_RESTRICT vx, 
+    size_t bx, 
+    const void * GGML_RESTRICT vy, 
+    size_t by, 
+    int nrc);
+#ifdef __cplusplus
+}
+#endif
+
+#else
+// 【非 ARM64 平台 (如 x86)】使用原来的 C 语言实现
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    // ... (把原来的 C 代码放在这里) ...
+}
+#endif
+#else
+void ggml_vec_dot_q8_0_q8_0(int n, 
+    float * GGML_RESTRICT s, 
+    size_t bs, 
+    const void * GGML_RESTRICT vx, 
+    size_t bx, 
+    const void * GGML_RESTRICT vy, 
+    size_t by, 
+    int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
 
@@ -1043,10 +1084,16 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 #endif
 
-    int ib = 0;
+    int ib = 0;//当前读取的块
     float sumf = 0;
+//为了看代码方便
+#ifndef __ARM_NEON
+#define __ARM_NEON
+#endif
 
 #if defined(__ARM_FEATURE_SVE)
+
+{
     svfloat32_t sumv0 = svdup_n_f32(0.0f);
     svfloat32_t sumv1 = svdup_n_f32(0.0f);
 
@@ -1166,37 +1213,121 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             assert(false && "Unsupported vector length");
             break;
     }
+}
+
 #elif defined(__ARM_NEON)
-    float32x4_t sumv0 = vdupq_n_f32(0.0f);
+
+{
+float32x4_t sumv0 = vdupq_n_f32(0.0f);
     float32x4_t sumv1 = vdupq_n_f32(0.0f);
+    float32x4_t sumv2 = vdupq_n_f32(0.0f);
+    float32x4_t sumv3 = vdupq_n_f32(0.0f);
 
-    for (; ib + 1 < nb; ib += 2) {
-        const block_q8_0 * GGML_RESTRICT x0 = &x[ib + 0];
-        const block_q8_0 * GGML_RESTRICT x1 = &x[ib + 1];
-        const block_q8_0 * GGML_RESTRICT y0 = &y[ib + 0];
-        const block_q8_0 * GGML_RESTRICT y1 = &y[ib + 1];
+    // 【优化 1】将清零操作全部提取到循环外部，节省寄存器分配开销
+    const int32x4_t vzero = vdupq_n_s32(0);
 
-        const int8x16_t x0_0 = vld1q_s8(x0->qs);
-        const int8x16_t x0_1 = vld1q_s8(x0->qs + 16);
-        const int8x16_t x1_0 = vld1q_s8(x1->qs);
-        const int8x16_t x1_1 = vld1q_s8(x1->qs + 16);
+    // 【优化 2】放弃数组索引，使用指针自增，降低内存地址计算单元(AGU)压力
+    const block_q8_0 * GGML_RESTRICT px = &x[ib];
+    const block_q8_0 * GGML_RESTRICT py = &y[ib];
 
-        // load y
-        const int8x16_t y0_0 = vld1q_s8(y0->qs);
-        const int8x16_t y0_1 = vld1q_s8(y0->qs + 16);
-        const int8x16_t y1_0 = vld1q_s8(y1->qs);
-        const int8x16_t y1_1 = vld1q_s8(y1->qs + 16);
+    // 【优化 3】展开度拉满至 4，给顺序流水线留足缓冲空间
+    for (; ib + 3 < nb; ib += 4) {
+        
+        // ----------------------------------------------------
+        // 阶段 A：提前加载并计算 Delta
+        // 让浮点乘法器 (FPU) 先跑起来，掩盖后面的内存加载延迟
+        // ----------------------------------------------------
+        float d0 = GGML_CPU_FP16_TO_FP32(px[0].d) * GGML_CPU_FP16_TO_FP32(py[0].d);
+        float d1 = GGML_CPU_FP16_TO_FP32(px[1].d) * GGML_CPU_FP16_TO_FP32(py[1].d);
+        float d2 = GGML_CPU_FP16_TO_FP32(px[2].d) * GGML_CPU_FP16_TO_FP32(py[2].d);
+        float d3 = GGML_CPU_FP16_TO_FP32(px[3].d) * GGML_CPU_FP16_TO_FP32(py[3].d);
 
-        sumv0 = vmlaq_n_f32(sumv0, vcvtq_f32_s32(vaddq_s32(
-                        ggml_vdotq_s32(vdupq_n_s32(0), x0_0, y0_0),
-                        ggml_vdotq_s32(vdupq_n_s32(0), x0_1, y0_1))), GGML_CPU_FP16_TO_FP32(x0->d)*GGML_CPU_FP16_TO_FP32(y0->d));
+        // ----------------------------------------------------
+        // 阶段 B：集中执行整数点积 (利用 ggml_vdotq_s32)
+        // C 编译器在看到这些无依赖的块时，会自动交织分配寄存器
+        // ----------------------------------------------------
+        int32x4_t p0 = vaddq_s32(
+            ggml_vdotq_s32(vzero, vld1q_s8(px[0].qs),      vld1q_s8(py[0].qs)),
+            ggml_vdotq_s32(vzero, vld1q_s8(px[0].qs + 16), vld1q_s8(py[0].qs + 16))
+        );
+        int32x4_t p1 = vaddq_s32(
+            ggml_vdotq_s32(vzero, vld1q_s8(px[1].qs),      vld1q_s8(py[1].qs)),
+            ggml_vdotq_s32(vzero, vld1q_s8(px[1].qs + 16), vld1q_s8(py[1].qs + 16))
+        );
+        int32x4_t p2 = vaddq_s32(
+            ggml_vdotq_s32(vzero, vld1q_s8(px[2].qs),      vld1q_s8(py[2].qs)),
+            ggml_vdotq_s32(vzero, vld1q_s8(px[2].qs + 16), vld1q_s8(py[2].qs + 16))
+        );
+        int32x4_t p3 = vaddq_s32(
+            ggml_vdotq_s32(vzero, vld1q_s8(px[3].qs),      vld1q_s8(py[3].qs)),
+            ggml_vdotq_s32(vzero, vld1q_s8(px[3].qs + 16), vld1q_s8(py[3].qs + 16))
+        );
 
-        sumv1 = vmlaq_n_f32(sumv1, vcvtq_f32_s32(vaddq_s32(
-                        ggml_vdotq_s32(vdupq_n_s32(0), x1_0, y1_0),
-                        ggml_vdotq_s32(vdupq_n_s32(0), x1_1, y1_1))), GGML_CPU_FP16_TO_FP32(x1->d)*GGML_CPU_FP16_TO_FP32(y1->d));
+        // ----------------------------------------------------
+        // 阶段 C：规约聚合与最终浮点累加
+        // 此时阶段 A 中的 Delta (d0~d3) 早就计算完毕，可以无缝衔接使用
+        // ----------------------------------------------------
+        sumv0 = vmlaq_n_f32(sumv0, vcvtq_f32_s32(p0), d0);
+        sumv1 = vmlaq_n_f32(sumv1, vcvtq_f32_s32(p1), d1);
+        sumv2 = vmlaq_n_f32(sumv2, vcvtq_f32_s32(p2), d2);
+        sumv3 = vmlaq_n_f32(sumv3, vcvtq_f32_s32(p3), d3);
+
+        px += 4;
+        py += 4;
     }
 
-    sumf = vaddvq_f32(sumv0) + vaddvq_f32(sumv1);
+    // 处理结尾剩余块...
+    // (需加上针对 ib 剩余未满 4 的元素的处理，你原有的循环框架可以缩小为步长 1 的尾部循环)
+
+    sumf = vaddvq_f32(sumv0) + vaddvq_f32(sumv1) + vaddvq_f32(sumv2) + vaddvq_f32(sumv3);
+}
+
+    // float32x4_t sumv0 = vdupq_n_f32(0.0f);
+    // float32x4_t sumv1 = vdupq_n_f32(0.0f);
+
+    // for (; ib + 1 < nb; ib += 2) {
+
+
+    //     const block_q8_0 * GGML_RESTRICT x0 = &x[ib + 0];
+    //     const block_q8_0 * GGML_RESTRICT x1 = &x[ib + 1];
+
+    //     const block_q8_0 * GGML_RESTRICT y0 = &y[ib + 0];
+    //     const block_q8_0 * GGML_RESTRICT y1 = &y[ib + 1];
+
+    //     const int8x16_t x0_0 = vld1q_s8(x0->qs);
+    //     const int8x16_t x0_1 = vld1q_s8(x0->qs + 16);
+    //     const int8x16_t x1_0 = vld1q_s8(x1->qs);
+    //     const int8x16_t x1_1 = vld1q_s8(x1->qs + 16);
+
+    //     // load y
+    //     const int8x16_t y0_0 = vld1q_s8(y0->qs);
+    //     const int8x16_t y0_1 = vld1q_s8(y0->qs + 16);
+    //     const int8x16_t y1_0 = vld1q_s8(y1->qs);
+    //     const int8x16_t y1_1 = vld1q_s8(y1->qs + 16);
+
+    //     sumv0 = vmlaq_n_f32(//向量乘标量之后加到另一个标量
+    //         sumv0, 
+    //         vcvtq_f32_s32(//将有符号数转化为浮点数
+    //                 vaddq_s32(//对应元素相加
+    //                             ggml_vdotq_s32(vdupq_n_s32(0),//提供4个32位整型变量
+    //                                          x0_0, 
+    //                                          y0_0),//计算向量的点积 
+    //                                                 //x0*y0 16个分成四份相乘相加到uint32的寄存器中
+    //                             ggml_vdotq_s32(vdupq_n_s32(0), x0_1, y0_1)
+    //                         )
+    //                             ), 
+    //         GGML_CPU_FP16_TO_FP32(x0->d)*GGML_CPU_FP16_TO_FP32(y0->d));
+
+    //     sumv1 = vmlaq_n_f32(sumv1, vcvtq_f32_s32
+    //         (vaddq_s32(
+    //                     ggml_vdotq_s32(vdupq_n_s32(0), x1_0, y1_0),
+    //                     ggml_vdotq_s32(vdupq_n_s32(0), x1_1, y1_1)
+    //                 )
+    //                 ), GGML_CPU_FP16_TO_FP32(x1->d)*GGML_CPU_FP16_TO_FP32(y1->d));
+    // }
+
+    // sumf = vaddvq_f32(sumv0) + vaddvq_f32(sumv1);
+
 #endif
     for (; ib < nb; ++ib) {
         int sumi = 0;
@@ -1210,6 +1341,9 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = sumf;
 }
+#endif
+//到这里了
+//===================================================================================================================================
 
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);

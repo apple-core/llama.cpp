@@ -20,7 +20,6 @@
 #include <unordered_set>
 
 #include "common.h"
-#include "download.h"
 #include "ggml.h"
 #include "llama.h"
 
@@ -313,9 +312,6 @@ static std::vector<int> parse_int_range(const std::string & s) {
 
 struct cmd_params {
     std::vector<std::string>         model;
-    std::vector<std::string>         hf_repo;
-    std::vector<std::string>         hf_file;
-    std::string                      hf_token;
     std::vector<int>                 n_prompt;
     std::vector<int>                 n_gen;
     std::vector<std::pair<int, int>> n_pg;
@@ -351,13 +347,12 @@ struct cmd_params {
     bool                             no_warmup;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
+    std::string                      csv_save_dir;  // <--- 修改为目录参数
+
 };
 
 static const cmd_params cmd_params_defaults = {
     /* model                */ { "models/7B/ggml-model-q4_0.gguf" },
-    /* hf_repo              */ {},
-    /* hf_file              */ {},
-    /* hf_token             */ "",
     /* n_prompt             */ { 512 },
     /* n_gen                */ { 128 },
     /* n_pg                 */ {},
@@ -379,7 +374,7 @@ static const cmd_params cmd_params_defaults = {
     /* devices              */ { {} },
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
-    /* use_mmap             */ { true },
+    /* use_mmap             */ { false },
     /* use_direct_io        */ { false },
     /* embeddings           */ { false },
     /* no_op_offload        */ { false },
@@ -393,6 +388,10 @@ static const cmd_params cmd_params_defaults = {
     /* no_warmup            */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
+
+    /* csv_save_dir         */ "",  // <--- 默认为空字符串
+
+
 };
 
 static void print_usage(int /* argc */, char ** argv) {
@@ -400,62 +399,81 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("\n");
     printf("options:\n");
     printf("  -h, --help\n");
-    printf("  --numa <distribute|isolate|numactl>         numa mode (default: disabled)\n");
-    printf("  -r, --repetitions <n>                       number of times to repeat each test (default: %d)\n", cmd_params_defaults.reps);
-    printf("  --prio <-1|0|1|2|3>                         process/thread priority (default: %d)\n", cmd_params_defaults.prio);
-    printf("  --delay <0...N> (seconds)                   delay between each test (default: %d)\n", cmd_params_defaults.delay);
-    printf("  -o, --output <csv|json|jsonl|md|sql>        output format printed to stdout (default: %s)\n", output_format_str(cmd_params_defaults.output_format));
-    printf("  -oe, --output-err <csv|json|jsonl|md|sql>   output format printed to stderr (default: %s)\n", output_format_str(cmd_params_defaults.output_format_stderr));
-    printf("  --list-devices                              list available devices and exit\n");
-    printf("  -v, --verbose                               verbose output\n");
-    printf("  --progress                                  print test progress indicators\n");
-    printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  --numa <distribute|isolate|numactl>       numa mode (default: disabled)\n");
+    printf("  -r, --repetitions <n>                     number of times to repeat each test (default: %d)\n",
+           cmd_params_defaults.reps);
+    printf("  --prio <-1|0|1|2|3>                          process/thread priority (default: %d)\n",
+           cmd_params_defaults.prio);
+    printf("  --delay <0...N> (seconds)                 delay between each test (default: %d)\n",
+           cmd_params_defaults.delay);
+    printf("  -o, --output <csv|json|jsonl|md|sql>      output format printed to stdout (default: %s)\n",
+           output_format_str(cmd_params_defaults.output_format));
+    printf("  -oe, --output-err <csv|json|jsonl|md|sql> output format printed to stderr (default: %s)\n",
+           output_format_str(cmd_params_defaults.output_format_stderr));
+    printf("  --csv-save-dir <dir>                      directory to save the auto-named csv file\n");  // <--- 修改说明
+    printf("  --list-devices                            list available devices and exit\n");
+    printf("  -v, --verbose                             verbose output\n");
+    printf("  --progress                                print test progress indicators\n");
+    printf("  --no-warmup                               skip warmup runs before benchmarking\n");
     if (llama_supports_rpc()) {
-        printf("  -rpc, --rpc <rpc_servers>                   register RPC devices (comma separated)\n");
+        printf("  -rpc, --rpc <rpc_servers>                 register RPC devices (comma separated)\n");
     }
     printf("\n");
     printf("test parameters:\n");
-    printf("  -m, --model <filename>                      (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
-    printf("  -hf, -hfr, --hf-repo <user>/<model>[:quant] Hugging Face model repository; quant is optional, case-insensitive\n");
-    printf("                                              default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.\n");
-    printf("                                              example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M\n");
-    printf("                                              (default: unused)\n");
-    printf("  -hff, --hf-file <file>                      Hugging Face model file. If specified, it will override the quant in --hf-repo\n");
-    printf("                                              (default: unused)\n");
-    printf("  -hft, --hf-token <token>                    Hugging Face access token\n");
-    printf("                                              (default: value from HF_TOKEN environment variable)\n");
-    printf("  -p, --n-prompt <n>                          (default: %s)\n", join(cmd_params_defaults.n_prompt, ",").c_str());
-    printf("  -n, --n-gen <n>                             (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
-    printf("  -pg <pp,tg>                                 (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
-    printf("  -d, --n-depth <n>                           (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
-    printf("  -b, --batch-size <n>                        (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
-    printf("  -ub, --ubatch-size <n>                      (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
-    printf("  -ctk, --cache-type-k <t>                    (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
-    printf("  -ctv, --cache-type-v <t>                    (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
-    printf("  -t, --threads <n>                           (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
-    printf("  -C, --cpu-mask <hex,hex>                    (default: %s)\n", join(cmd_params_defaults.cpu_mask, ",").c_str());
-    printf("  --cpu-strict <0|1>                          (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
-    printf("  --poll <0...100>                            (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
-    printf("  -ngl, --n-gpu-layers <n>                    (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
-    printf("  -ncmoe, --n-cpu-moe <n>                     (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
-    printf("  -sm, --split-mode <none|layer|row>          (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
-    printf("  -mg, --main-gpu <i>                         (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
-    printf("  -nkvo, --no-kv-offload <0|1>                (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
-    printf("  -fa, --flash-attn <0|1>                     (default: %s)\n", join(cmd_params_defaults.flash_attn, ",").c_str());
-    printf("  -dev, --device <dev0/dev1/...>              (default: auto)\n");
-    printf("  -mmp, --mmap <0|1>                          (default: %s)\n", join(cmd_params_defaults.use_mmap, ",").c_str());
-    printf("  -dio, --direct-io <0|1>                     (default: %s)\n", join(cmd_params_defaults.use_direct_io, ",").c_str());
-    printf("  -embd, --embeddings <0|1>                   (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
-    printf("  -ts, --tensor-split <ts0/ts1/..>            (default: 0)\n");
+    printf("  -m, --model <filename>                    (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
+    printf("  -p, --n-prompt <n>                        (default: %s)\n",
+           join(cmd_params_defaults.n_prompt, ",").c_str());
+    printf("  -n, --n-gen <n>                           (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
+    printf("  -pg <pp,tg>                               (default: %s)\n",
+           join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
+    printf("  -d, --n-depth <n>                         (default: %s)\n",
+           join(cmd_params_defaults.n_depth, ",").c_str());
+    printf("  -b, --batch-size <n>                      (default: %s)\n",
+           join(cmd_params_defaults.n_batch, ",").c_str());
+    printf("  -ub, --ubatch-size <n>                    (default: %s)\n",
+           join(cmd_params_defaults.n_ubatch, ",").c_str());
+    printf("  -ctk, --cache-type-k <t>                  (default: %s)\n",
+           join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
+    printf("  -ctv, --cache-type-v <t>                  (default: %s)\n",
+           join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
+    printf("  -t, --threads <n>                         (default: %s)\n",
+           join(cmd_params_defaults.n_threads, ",").c_str());
+    printf("  -C, --cpu-mask <hex,hex>                  (default: %s)\n",
+           join(cmd_params_defaults.cpu_mask, ",").c_str());
+    printf("  --cpu-strict <0|1>                        (default: %s)\n",
+           join(cmd_params_defaults.cpu_strict, ",").c_str());
+    printf("  --poll <0...100>                          (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
+    printf("  -ngl, --n-gpu-layers <n>                  (default: %s)\n",
+           join(cmd_params_defaults.n_gpu_layers, ",").c_str());
+    printf("  -ncmoe, --n-cpu-moe <n>                   (default: %s)\n",
+           join(cmd_params_defaults.n_cpu_moe, ",").c_str());
+    printf("  -sm, --split-mode <none|layer|row>        (default: %s)\n",
+           join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
+    printf("  -mg, --main-gpu <i>                       (default: %s)\n",
+           join(cmd_params_defaults.main_gpu, ",").c_str());
+    printf("  -nkvo, --no-kv-offload <0|1>              (default: %s)\n",
+           join(cmd_params_defaults.no_kv_offload, ",").c_str());
+    printf("  -fa, --flash-attn <0|1>                   (default: %s)\n",
+           join(cmd_params_defaults.flash_attn, ",").c_str());
+    printf("  -dev, --device <dev0/dev1/...>            (default: auto)\n");
+    printf("  -mmp, --mmap <0|1>                        (default: %s)\n",
+           join(cmd_params_defaults.use_mmap, ",").c_str());
+    printf("  -dio, --direct-io <0|1>                   (default: %s)\n",
+           join(cmd_params_defaults.use_direct_io, ",").c_str());
+    printf("  -embd, --embeddings <0|1>                 (default: %s)\n",
+           join(cmd_params_defaults.embeddings, ",").c_str());
+    printf("  -ts, --tensor-split <ts0/ts1/..>          (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
-    printf("                                              (default: disabled)\n");
-    printf("  -nopo, --no-op-offload <0|1>                (default: 0)\n");
-    printf("  --no-host <0|1>                             (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
+    printf("                                            (default: disabled)\n");
+    printf("  -nopo, --no-op-offload <0|1>              (default: 0)\n");
+    printf("  --no-host <0|1>                           (default: %s)\n",
+           join(cmd_params_defaults.no_host, ",").c_str());
     printf("\n");
     printf(
         "Multiple values can be given for each parameter by separating them with ','\n"
         "or by specifying the parameter multiple times. Ranges can be given as\n"
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
+
 }
 
 static ggml_type ggml_type_from_name(const std::string & s) {
@@ -504,10 +522,6 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.progress             = cmd_params_defaults.progress;
     params.no_warmup            = cmd_params_defaults.no_warmup;
 
-    if (const char * env = getenv("HF_TOKEN")) {
-        params.hf_token = env;
-    }
-
     for (int i = 1; i < argc; i++) {
         arg = argv[i];
         if (arg.compare(0, arg_prefix.size(), arg_prefix) == 0) {
@@ -525,26 +539,6 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
                 params.model.insert(params.model.end(), p.begin(), p.end());
-            } else if (arg == "-hf" || arg == "-hfr" || arg == "--hf-repo") {
-                if (++i >= argc) {
-                    invalid_param = true;
-                    break;
-                }
-                auto p = string_split<std::string>(argv[i], split_delim);
-                params.hf_repo.insert(params.hf_repo.end(), p.begin(), p.end());
-            } else if (arg == "-hff" || arg == "--hf-file") {
-                if (++i >= argc) {
-                    invalid_param = true;
-                    break;
-                }
-                auto p = string_split<std::string>(argv[i], split_delim);
-                params.hf_file.insert(params.hf_file.end(), p.begin(), p.end());
-            } else if (arg == "-hft" || arg == "--hf-token") {
-                if (++i >= argc) {
-                    invalid_param = true;
-                    break;
-                }
-                params.hf_token = argv[i];
             } else if (arg == "-p" || arg == "--n-prompt") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -958,6 +952,12 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "--csv-save-dir") {  // <--- 新增解析逻辑开始
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.csv_save_dir = argv[i];  // <--- 新增解析逻辑结束
             } else {
                 invalid_param = true;
                 break;
@@ -973,27 +973,6 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         fprintf(stderr, "error: invalid parameter for argument: %s\n", arg.c_str());
         print_usage(argc, argv);
         exit(1);
-    }
-
-    if (!params.hf_repo.empty()) {
-        for (size_t i = 0; i < params.hf_repo.size(); i++) {
-            common_params_model model;
-
-            if (params.hf_file.empty() || params.hf_file[i].empty()) {
-                model.hf_repo = params.hf_repo[i];
-            } else {
-                model.hf_repo = params.hf_repo[i];
-                model.hf_file = params.hf_file[i];
-            }
-
-            auto download_result = common_download_model(model, params.hf_token);
-            if (download_result.model_path.empty()) {
-                fprintf(stderr, "error: failed to download model from HuggingFace\n");
-                exit(1);
-            }
-
-            params.model.push_back(download_result.model_path);
-        }
     }
 
     // set defaults
@@ -1807,7 +1786,7 @@ struct markdown_printer : public printer {
         if (!is_cpu_backend) {
             fields.emplace_back("n_gpu_layers");
         }
-        if (params.n_cpu_moe.size() > 1 || params.n_cpu_moe != cmd_params_defaults.n_cpu_moe) {
+        if (params.n_cpu_moe.size() > 1) {
             fields.emplace_back("n_cpu_moe");
         }
         if (params.n_threads.size() > 1 || params.n_threads != cmd_params_defaults.n_threads || is_cpu_backend) {
@@ -2125,6 +2104,33 @@ int main(int argc, char ** argv) {
         p_err->print_header(params);
     }
 
+// --- 新增：生成带时间的 CSV 文件名，并创建横向拼接的二维容器 ---
+    std::vector<std::string> summary_logs;
+    std::string              final_csv_path = "";
+
+    std::vector<std::string>              csv_headers;
+    std::vector<std::vector<std::string>> csv_rows;
+
+    if (!params.csv_save_dir.empty()) {
+        time_t      t       = time(NULL);
+        struct tm * tm_info = localtime(&t);
+        char        time_buf[64];
+        strftime(time_buf, sizeof(time_buf), "%Y%m%d_%H%M%S.csv", tm_info);
+
+        final_csv_path = params.csv_save_dir;
+        if (final_csv_path.back() != '/' && final_csv_path.back() != '\\') {
+            final_csv_path += "/";
+        }
+        final_csv_path += time_buf;
+
+        // 初始化第一列: iteration
+        csv_headers.push_back("iteration");
+        csv_rows.resize(params.reps);
+        for (int i = 0; i < params.reps; i++) {
+            csv_rows[i].push_back(std::to_string(i + 1));
+        }
+    }
+
     std::vector<cmd_params_instance> params_instances = get_cmd_params_instances(params);
 
     llama_model *               lmodel    = nullptr;
@@ -2292,6 +2298,83 @@ int main(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+
+// --- 新增：每次迭代完毕后追加写入 CSV ---
+            if (!final_csv_path.empty()) {
+                FILE * f = fopen(final_csv_path.c_str(), "a");
+                if (f) {
+                    std::string test_name;
+                    if (t.n_prompt > 0 && t.n_gen == 0) {
+                        test_name = "pp" + std::to_string(t.n_prompt);
+                    } else if (t.n_gen > 0 && t.n_prompt == 0) {
+                        test_name = "tg" + std::to_string(t.n_gen);
+                    } else {
+                        test_name = "pp" + std::to_string(t.n_prompt) + "+tg" + std::to_string(t.n_gen);
+                    }
+
+                    double ts = 1e9 * (t.n_prompt + t.n_gen) / t_ns;
+                    // 新增：将纳秒转换为毫秒
+                    double time_ms = t_ns / 1000000.0;
+
+                    // 修改这里：按照 iteration, test_name, time_ms, token_per_sec 的顺序写入
+                    fprintf(f, "%d,%s,%.2f,%.2f\n", i + 1, test_name.c_str(), time_ms, ts);
+                    fclose(f);
+                }
+            }
+            // ------------------------------------------
+        }  // 这是 for (int i = 0; i < params.reps; i++) 的结束括号
+
+// --- 新增：将当前测试(如pp512)的全部迭代数据横向追加到 CSV 容器中 ---
+        if (!final_csv_path.empty() && params.reps > 0) {
+            csv_headers.push_back("test_name");
+            csv_headers.push_back("time_ms");
+            csv_headers.push_back("token_per_sec");
+
+            std::string test_name;
+            if (t.n_prompt > 0 && t.n_gen == 0) {
+                test_name = "pp" + std::to_string(t.n_prompt);
+            } else if (t.n_gen > 0 && t.n_prompt == 0) {
+                test_name = "tg" + std::to_string(t.n_gen);
+            } else {
+                test_name = "pp" + std::to_string(t.n_prompt) + "+tg" + std::to_string(t.n_gen);
+            }
+
+            for (int i = 0; i < params.reps; i++) {
+                uint64_t t_ns    = t.samples_ns[i];
+                double   time_ms = t_ns / 1000000.0;
+                double   ts      = 1e9 * (t.n_prompt + t.n_gen) / t_ns;
+
+                csv_rows[i].push_back(test_name);
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%.2f", time_ms);
+                csv_rows[i].push_back(buf);
+                snprintf(buf, sizeof(buf), "%.2f", ts);
+                csv_rows[i].push_back(buf);
+            }
+        }
+
+        // --- 收集汇总信息，存入 summary_logs 等待最后打印 ---
+        if (params.reps > 0) {
+            auto ts_vec = t.get_ts();
+            if (!ts_vec.empty()) {
+                double max_ts = *std::max_element(ts_vec.begin(), ts_vec.end());
+                double min_ts = *std::min_element(ts_vec.begin(), ts_vec.end());
+                double avg_ts = t.avg_ts();
+
+                std::string test_name;
+                if (t.n_prompt > 0 && t.n_gen == 0) {
+                    test_name = "pp" + std::to_string(t.n_prompt);
+                } else if (t.n_gen > 0 && t.n_prompt == 0) {
+                    test_name = "tg" + std::to_string(t.n_gen);
+                } else {
+                    test_name = "pp" + std::to_string(t.n_prompt) + "+tg" + std::to_string(t.n_gen);
+                }
+
+                char buf[256];
+                snprintf(buf, sizeof(buf), "[%-9s] Max: %8.2f t/s | Min: %8.2f t/s | Avg: %8.2f t/s", test_name.c_str(),
+                         max_ts, min_ts, avg_ts);
+                summary_logs.push_back(std::string(buf));
+            }
         }
 
         if (p) {
@@ -2320,6 +2403,39 @@ int main(int argc, char ** argv) {
     if (p_err) {
         p_err->print_footer();
     }
+
+// --- 新增：在所有测试结束后，统一输出打印并写入横向 CSV ---
+    if (!summary_logs.empty()) {
+        printf("\n=================================================================\n");
+        printf("                   BENCHMARK SUMMARY (%d iterations)               \n", params.reps);
+        printf("=================================================================\n");
+        for (const auto & log : summary_logs) {
+            printf("%s\n", log.c_str());
+        }
+
+        if (!final_csv_path.empty()) {
+            FILE * f = fopen(final_csv_path.c_str(), "w");
+            if (f) {
+                // 1. 写入表头 (例如: iteration, test_name, time_ms, token_per_sec, test_name, ...)
+                for (size_t i = 0; i < csv_headers.size(); i++) {
+                    fprintf(f, "%s%s", csv_headers[i].c_str(), i == csv_headers.size() - 1 ? "\n" : ",");
+                }
+                // 2. 写入横向拼接的每一行
+                for (int i = 0; i < params.reps; i++) {
+                    for (size_t j = 0; j < csv_rows[i].size(); j++) {
+                        fprintf(f, "%s%s", csv_rows[i][j].c_str(), j == csv_rows[i].size() - 1 ? "\n" : ",");
+                    }
+                }
+                fclose(f);
+                printf("-----------------------------------------------------------------\n");
+                printf("CSV Data Saved To: %s\n", final_csv_path.c_str());
+            } else {
+                fprintf(stderr, "error: failed to write csv file at %s\n", final_csv_path.c_str());
+            }
+        }
+        printf("=================================================================\n\n");
+    }
+    // ----------------------------------------------------------------------
 
     llama_backend_free();
 
